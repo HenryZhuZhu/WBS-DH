@@ -1389,6 +1389,8 @@ input[data-full-text]:focus{text-overflow:clip}
 .detail-sheet-header:has(.case-overview-fields)>.detail-header-summary{width:calc(100% - 212px);margin-left:48px;margin-right:0}
 @media(max-width:1100px){.detail-sheet-header:has(.case-overview-fields)>.detail-header-summary{margin-left:16px}}
 @media(max-width:900px){.detail-sheet-header:has(.case-overview-fields)>.detail-header-summary{width:100%;margin-left:0}.detail-header-summary>.case-overview-fields{margin-left:0;margin-right:0}}
+.workspace-search-hit{background:#fff0b3;color:inherit;border-radius:3px;padding:1px 3px;box-decoration-break:clone}
+.workspace-search-caption{font-size:12px;color:var(--muted);margin:0 0 8px}
 </style>
 </head>
 <body>
@@ -2174,8 +2176,7 @@ function validateCaseCreation(state,values,audit=true,flow=null,actor=CURRENT_US
     return [task.id,{start:task.start,due:task.due}];
   })):PROTOTYPE_FEATURES.taskDependencies?planTaskDates(definitions,values.start):new Map(definitions.map(task=>[task.id,{start:values.start,due:values.due}]));
   check(PEOPLE.includes(values.owner),'请选择有效的负责人');
-  const project=values.project?findProject(state,values.project):null;check(!values.project||project&&project.status==='active','Project不存在或已完成，不能新增Case');
-  if(audit&&project)check(canManageProject(state,project,actor),'仅Project负责人可将新建Case纳入本人负责的Project；其他用户请先创建未归属Case');
+  const project=requireMutableProject(state,values.project,actor);
   validateCaseProjectDates(state,values,values.project);
   if(audit){requireAssignmentTarget(state,actor,'case',{...values},values.owner,true);for(const task of definitions)requireAssignmentTarget(state,actor,'task',task,task.owner,true);}
   return {template,version,definitions,project,plans};
@@ -2819,21 +2820,29 @@ function requireMutableProject(state,id,actor){if(!id)return null;const project=
 function canAccessCaseTransfer(state,item,actor){
   return !!(item&&visibleTo(state,actor,'case',item));
 }
-function caseTransferBlockReason(state,item,projectId,actor){
+function canSupplementCaseProject(state,item,actor){
+  return !!(item&&!item.parentCaseId&&!item.project&&item.status==='active'&&item.owner===actor&&!workDefinitionEditBlockReason(state,'case',item,actor));
+}
+function caseTransferBlockReason(state,item,projectId,actor,entry='project',rootValues=item){
+  if(!['project','case'].includes(entry))return 'Project归属操作入口无效';
   if(!canAccessCaseTransfer(state,item,actor))return 'Case不存在或没有整体转移权限';
   if(item.parentCaseId)return '仅支持顶层Case及全部下级整体转移，subCase不支持移动或单独转移';
   if(item.project)return '本期仅支持转入未归属Case；已归属Case不能转出、清空归属或跨Project转移';
   if(!projectId)return '请选择进行中的目标Project，不能通过清空归属转移Case';
+  if(entry==='case'&&!canSupplementCaseProject(state,item,actor))return '仅进行中的未归属顶层Case当前负责人可补选所属Project';
   if(item.status!=='active')return ({ready:'待接受Case不能转入，请先接受',rejected:'已拒绝Case不能转入，请重新分配并接受',done:'已完成Case不能转入',terminated:'已终止Case不能转入'})[item.status]||'当前Case状态不允许转入';
   const target=findProject(state,projectId);
   if(projectId&&(!target||!visibleTo(state,actor,'project',target)))return '目标Project不存在或无权选择';
   if(target&&target.status!=='active')return '目标Project必须为进行中，已完成Project不允许转入Case';
-  if(target&&!canManageProject(state,target,actor))return '仅目标Project负责人可转入未归属Case';
+  if(entry==='project'&&target&&!canManageProject(state,target,actor))return '仅目标Project负责人可转入未归属Case';
   const branch=caseBranch(state,item.id),ids=new Set(branch.map(child=>child.id));
   if(branch.some(child=>child.project!==item.project))return '工作树Project归属不一致，请先检查现有数据';
   if(target){
     if(!validDate(target.start)||!validDate(target.due)||target.due<target.start)return '目标Project起止日期无效，请先填写';
-    const outside=[...branch,...state.tasks.filter(task=>ids.has(task.caseId))].find(child=>!validDate(child.start)||!validDate(child.due)||child.due<child.start||child.start<target.start||child.due>target.due);
+    const outside=[...branch,...state.tasks.filter(task=>ids.has(task.caseId))].find(child=>{
+      const dates=child===item?rootValues:child;
+      return !validDate(dates.start)||!validDate(dates.due)||dates.due<dates.start||dates.start<target.start||dates.due>target.due;
+    });
     if(outside)return `${outside.caseId?'Task':'Case'}「${outside.name}」日期须在目标Project起止日期范围内（${target.start} 至 ${target.due}）`;
   }
   return '';
@@ -2849,8 +2858,8 @@ function caseEditBlockReason(state,instance,actor){
   return '';
 }
 function requireCaseOwnerEdit(state,id,actor){const instance=findCase(state,id),reason=caseEditBlockReason(state,instance,actor);check(!reason,reason);return instance;}
-function moveCase(state,id,projectId,actor){
-  const instance=findCase(state,id),reason=caseTransferBlockReason(state,instance,projectId,actor);check(!reason,reason);
+function moveCase(state,id,projectId,actor,entry='project',rootValues=findCase(state,id)){
+  const instance=findCase(state,id),reason=caseTransferBlockReason(state,instance,projectId,actor,entry,rootValues);check(!reason,reason);
   const source=findProject(state,instance.project),target=requireMutableProject(state,projectId,actor);
   if((instance.project||'')===(target?.id||''))return instance;
   const branch=caseBranch(state,id);
@@ -2866,10 +2875,11 @@ function moveCase(state,id,projectId,actor){
 }
 function editCase(state,id,values,actor,dueReason='',projectId=undefined){
   const item=requireWorkDefinitionEdit(state,'case',id,actor);
-  check(projectId===undefined||projectId===(item.project||''),'Case编辑页不能变更Project归属，请由Project负责人在Project编辑页转入未归属Case');
-  check(!Object.hasOwn(values,'project')||(values.project||'')===(item.project||''),'Case编辑页不能变更Project归属，请由Project负责人在Project编辑页转入未归属Case');
+  check(projectId===undefined||!Object.hasOwn(values,'project')||projectId===values.project,'Project归属参数不一致');
+  const targetProject=projectId!==undefined?projectId:Object.hasOwn(values,'project')?values.project:item.project||'',projectChanged=targetProject!==(item.project||'');
+  check(typeof targetProject==='string','请选择有效的所属Project');
+  if(projectChanged){const reason=caseTransferBlockReason(state,item,targetProject,actor,'case',values);check(!reason,reason);}
   if(item.status!=='active'){
-    check(projectId===undefined||projectId===item.project,'待接受或已拒绝的Case不能变更Project归属');
     const outside=caseTasks(state,id).filter(task=>task.start<values.start||task.due>values.due);
     check(!outside.length,'请先调整超出新日期范围的Task：'+outside.map(task=>task.name).join('、'));
   }
@@ -2879,10 +2889,11 @@ function editCase(state,id,values,actor,dueReason='',projectId=undefined){
   validateRequirementFiles(references);
   const referencesChanged=Object.hasOwn(values,'requirementFiles')&&JSON.stringify(references)!==JSON.stringify(item.requirementFiles||[]);
   const previousDefinition={name:item.name,owner:item.owner,start:item.start,due:item.due,background:item.background||'',goal:item.goal,completionStandard:item.completionStandard||'',requirementFiles:clone(item.requirementFiles||[])};
-  validateCaseProjectDates(state,values,projectId===undefined?item.project:projectId);
-  validateNestedDates(state,item,values,projectId===undefined?item.project:projectId);
+  validateCaseProjectDates(state,values,targetProject);
+  validateNestedDates(state,item,values,targetProject);
   const dateReason=dueDateChangeReason(item,values.due,dueReason),previousDue=item.due;
   const old=item.owner,before=assignmentSnapshot(state,'case',item),managerEdit=old!==actor,editorRole=item.status!=='active'&&workCreator(state,'case',item)===actor?'创建人':'上级Case负责人';if(old!==values.owner)requireAssignmentTarget(state,actor,'case',item,values.owner);
+  if(projectChanged)moveCase(state,id,targetProject,actor,'case',values);
   preserveRejectionHistory(state,'case',item,actor);
   Object.assign(item,{name,background,goal,completionStandard,owner:values.owner,start:values.start,due:values.due});
   if(Object.hasOwn(values,'requirementFiles')){item.requirementFiles=references;if(Array.isArray(item.files))item.files=[];}
@@ -3742,7 +3753,7 @@ function positionWorkspaceFilter(){positionAnchoredPopover(document.querySelecto
 function caseWorkspaceMetrics(){
   const items=caseWorkspaceBase(),keys=['active','done','terminated','overdue','blocked'];
   const count=key=>items.filter(item=>workMatchesMetric(item,key)).length;
-  return `<div class="workspace-status-metrics" style="--columns:5" aria-label="工作状态与风险指标，单选，再次点击取消">${keys.map(key=>`<button class="metric" data-case-metric="${key}" aria-pressed="${selectedCaseMetric()===key}"${['blocked','overdue'].includes(key)?` title="${key==='blocked'?'按自身有未解决阻塞的工作去重':'按超期工作统计'}，单选，再次点击取消；两项数量可重叠"`:''} onclick="setCaseMetric('${key}')"><div class="muted">${key==='blocked'?'有阻塞':key==='overdue'?'超期':statusLabels[key]}</div><div class="number${['overdue','blocked'].includes(key)?' bad':''}">${count(key)}<small>项</small></div></button>`).join('')}</div>`;
+  return `${ui.query.trim()?'<p class="workspace-search-caption">仅统计搜索命中项；筛选命中对象后保留其完整下级分支。</p>':''}<div class="workspace-status-metrics" style="--columns:5" aria-label="工作状态与风险指标，单选，再次点击取消">${keys.map(key=>`<button class="metric" data-case-metric="${key}" aria-pressed="${selectedCaseMetric()===key}"${['blocked','overdue'].includes(key)?` title="${key==='blocked'?'按自身有未解决阻塞的工作去重':'按超期工作统计'}，单选，再次点击取消；两项数量可重叠"`:''} onclick="setCaseMetric('${key}')"><div class="muted">${key==='blocked'?'有阻塞':key==='overdue'?'超期':statusLabels[key]}</div><div class="number${['overdue','blocked'].includes(key)?' bad':''}">${count(key)}<small>项</small></div></button>`).join('')}</div>`;
 }
 function caseScopeControls(){
   return caseWorkspaceToolbar();
@@ -3785,11 +3796,21 @@ function normalizeCaseWorkspaceFilters(){
 }
 function caseWorkspaceMatches(){const items=caseWorkspaceBase(),statuses=caseStatusValues();return items.filter(item=>(!statuses.length||statuses.includes(item.status))&&(!ui.caseOverdue||late(item))&&(!ui.caseBlocked||ownWorkBlocker(item)));}
 function caseWorkspaceModel(items=caseWorkspaceMatches(),availableCases=listCases(),availableTasks=listTasks()){
-  const all=[...availableCases,...availableTasks].map(workspaceNode),byKey=new Map(all.map(node=>[node.key,node])),matched=new Set(items.map(item=>workspaceNode(item).key)),required=new Set(matched);
+  const all=[...availableCases,...availableTasks].map(workspaceNode),byKey=new Map(all.map(node=>[node.key,node])),matched=new Set(items.map(item=>workspaceNode(item).key)),displayed=new Set(matched);
+  if(ui.query.trim()&&ui.caseView!=='tree'){
+    const children=new Map();
+    for(const node of all){if(!children.has(node.parent))children.set(node.parent,[]);children.get(node.parent).push(node);}
+    const pending=items.filter(item=>!item.caseId).map(item=>item.id),visited=new Set();
+    while(pending.length){
+      const id=pending.pop();if(visited.has(id))continue;visited.add(id);
+      for(const child of children.get(id)||[]){displayed.add(child.key);if(child.kind==='case')pending.push(child.item.id);}
+    }
+  }
+  const required=new Set(displayed);
   for(const item of items)for(const parent of caseAncestors(db,item.caseId||item.id))if(byKey.has('case:'+parent.id))required.add('case:'+parent.id);
   const nodes=all.filter(node=>required.has(node.key)),children=new Map();
   for(const node of nodes){const parent=required.has('case:'+node.parent)?'case:'+node.parent:'';if(!children.has(parent))children.set(parent,[]);children.get(parent).push(node);}
-  return {nodes,byKey,matched,required,children,roots:children.get('')||[]};
+  return {nodes,byKey,matched,displayed,required,children,roots:children.get('')||[]};
 }
 function workspaceExpanded(node){return node.kind==='case'&&(ui.caseView==='tree'?ui.caseGraph.expanded:ui.caseExpanded).includes(node.item.id);}
 function workspaceChildren(node,model){return model.children.get(node.key)||[];}
@@ -3813,7 +3834,7 @@ function prepareCaseWorkspace(){
 function caseWorkspaceEntries(model,compressPaths=true){
   function build(node){
     const descendants=workspaceExpanded(node)?workspaceChildren(node,model).map(build):[];
-    if(model.matched.has(node.key))return {type:'work',node,children:descendants};
+    if(model.displayed.has(node.key))return {type:'work',node,children:descendants};
     if(compressPaths&&descendants.length===1&&descendants[0].type==='path')return {type:'path',chain:[node,...descendants[0].chain],children:descendants[0].children};
     return {type:'path',chain:[node],children:descendants};
   }
@@ -3854,16 +3875,20 @@ function clearCaseWorkspace(all=false){
 function caseSourceBreadcrumbs(caseId){
   return caseAncestors(db,caseId).reverse().map(parent=>`${workTypeTag('case',parent)}<span>${escapeHtml(parent.name)}</span>`).join('<span class="workspace-source-separator" aria-hidden="true"> / </span>');
 }
+function workspaceObjectName(node,model){
+  const name=escapeHtml(node.item.name);
+  return ui.query.trim()&&ui.caseView!=='tree'&&model.matched.has(node.key)?`<mark class="workspace-search-hit" aria-label="搜索命中：${name}">${name}</mark>`:name;
+}
 function caseWorkspaceTable(model){
   if(!model.matched.size)return workspaceEmpty();
   const entries=caseWorkspaceEntries(model,false),rows=entries.map(entry=>{
     const context=entry.type==='path',node=context?entry.chain[0]:entry.node,{item,kind}=node;
     const parent=kind==='task'?taskCase(db,item):item;
-    return `<tr class="workspace-work-row${context?' workspace-context-row':''}" ${context?`data-context-case-id="${item.id}"`:`data-work-kind="${kind}" data-work-id="${item.id}" data-${kind}-id="${item.id}"`}><td class="workspace-name-cell">${workspaceGuides(entry)}<div class="workspace-name" style="padding-left:${entry.depth*22}px">${workspaceDisclosure(node,model)}${workTypeTag(kind,item)}<div class="workspace-name-content"><button id="workspace-open-${kind}-${item.id}" class="link workspace-object-name" onclick="openWorkspaceObject('${kind}','${item.id}')">${escapeHtml(item.name)}</button>${kind==='case'?`<button type="button" class="workspace-tree-entry" title="查看此Case的树结构" aria-label="查看${escapeHtml(item.name)}的树结构" onclick="openCaseTree('${item.id}')">${icon('tree')}</button>`:''}</div></div></td><td>${escapeHtml(item.owner)}</td><td>${kind==='case'?workspaceChildProgress(item):'<span class="small muted">—</span>'}</td><td><div class="child-work-status">${badge(item)}</div></td><td><span class="mono">${escapeHtml(item.start||'待确定')}</span></td><td>${dateCell(item)}</td><td>${escapeHtml(caseProjectName(parent))}</td></tr>`;
+    return `<tr class="workspace-work-row${context?' workspace-context-row':''}" ${context?`data-context-case-id="${item.id}"`:`data-work-kind="${kind}" data-work-id="${item.id}" data-${kind}-id="${item.id}"`}><td class="workspace-name-cell">${workspaceGuides(entry)}<div class="workspace-name" style="padding-left:${entry.depth*22}px">${workspaceDisclosure(node,model)}${workTypeTag(kind,item)}<div class="workspace-name-content"><button id="workspace-open-${kind}-${item.id}" class="link workspace-object-name" onclick="openWorkspaceObject('${kind}','${item.id}')">${workspaceObjectName(node,model)}</button>${kind==='case'?`<button type="button" class="workspace-tree-entry" title="查看此Case的树结构" aria-label="查看${escapeHtml(item.name)}的树结构" onclick="openCaseTree('${item.id}')">${icon('tree')}</button>`:''}</div></div></td><td>${escapeHtml(item.owner)}</td><td>${kind==='case'?workspaceChildProgress(item):'<span class="small muted">—</span>'}</td><td><div class="child-work-status">${badge(item)}</div></td><td><span class="mono">${escapeHtml(item.start||'待确定')}</span></td><td>${dateCell(item)}</td><td>${escapeHtml(caseProjectName(parent))}</td></tr>`;
   }).join('');
   const count=entries.filter(entry=>entry.type==='work').length,nameWidth=Math.max(300,268+Math.max(0,...entries.map(entry=>entry.depth))*22);
   const columns=[nameWidth,84,148,148,116,116,172];
-  return `<div class="table-scroll"><table class="case-list workspace-case-list" style="min-width:${columns.reduce((total,width)=>total+width,0)}px"><colgroup>${columns.map(width=>`<col style="width:${width}px">`).join('')}</colgroup><thead><tr><th>Case名称</th><th>负责人</th><th>下级进展</th><th>Case 状态</th><th>开始日期</th><th>完成日期</th><th>所属 Project</th></tr></thead><tbody>${rows}</tbody></table></div><div class="summary-line">${model.matched.size} 项${count<model.matched.size?' · 已显示 '+count+' 项':''} · 上级节点不计入结果 · 下级进展仅统计有效直属工作</div>`;
+  return `<div class="table-scroll"><table class="case-list workspace-case-list" style="min-width:${columns.reduce((total,width)=>total+width,0)}px"><colgroup>${columns.map(width=>`<col style="width:${width}px">`).join('')}</colgroup><thead><tr><th>Case名称</th><th>负责人</th><th>下级进展</th><th>Case 状态</th><th>开始日期</th><th>完成日期</th><th>所属 Project</th></tr></thead><tbody>${rows}</tbody></table></div><div class="summary-line">${ui.query.trim()?`搜索命中 ${model.matched.size} 项 · 分支工作 ${model.displayed.size} 项 · 已显示 ${count} 项（不含来源上级）`:`${model.matched.size} 项${count<model.matched.size?' · 已显示 '+count+' 项':''} · 上级节点不计入结果`} · 下级进展仅统计有效直属工作</div>`;
 }
 function caseWorkspaceOptions(selected=ui.ganttCaseId,placeholder='全部 Case／subCase'){
   const items=listCases(),ids=new Set(items.map(item=>item.id)),ordered=[];
@@ -4717,8 +4742,8 @@ function responsibilityOwnerField(kind,item,label){
 }
 function simulationNote(actor,action,compact=false){if(compact)return `<p class="submission-identity">模拟身份：<strong>${escapeHtml(actor)}</strong> · ${escapeHtml(action)}</p>`;return `<div class="notice" style="margin-bottom:18px">模拟操作身份：<strong>${escapeHtml(actor)}</strong> · ${action}。当前为演示代办，不代表真实登录鉴权。</div>`;}
 function caseProjectField(value='',allowCreate=false,editing=false,instance=editing&&findCase(db,ui.caseId)){
-  if(editing)return `<div class="field full"><label>所属 Project</label><input value="${escapeHtml(instance?caseProjectName(instance):findProject(db,value)?.name||'未归属 Project')}" disabled><input type="hidden" name="project" value="${escapeHtml(value)}"></div>`;
-  return `<div class="field full"><label for="field-project">所属 Project（仅本人负责的进行中Project）</label><select id="field-project" name="project"><option value="" ${!value?'selected':''}>未归属Project</option>${db.projects.filter(project=>canManageProject(db,project,CURRENT_USER)).map(project=>`<option value="${escapeHtml(project.id)}" ${value===project.id?'selected':''}>${escapeHtml(project.name)}</option>`).join('')}</select></div>`;
+  if(editing&&!canSupplementCaseProject(db,instance,CURRENT_USER))return `<div class="field full"><label>所属 Project</label><input value="${escapeHtml(instance?caseProjectName(instance):findProject(db,value)?.name||'未归属 Project')}" disabled><input type="hidden" name="project" value="${escapeHtml(value)}"></div>`;
+  return `<div class="field full"><label for="field-project">所属 Project（可选）</label><select id="field-project" name="project"><option value="" ${!value?'selected':''}>未归属Project</option>${db.projects.filter(project=>project.status==='active'&&visibleTo(db,CURRENT_USER,'project',project)).map(project=>`<option value="${escapeHtml(project.id)}" ${value===project.id?'selected':''}>${escapeHtml(project.name)}</option>`).join('')}</select></div>`;
 }
 function caseManagementActions(item){
   if(['ready','rejected'].includes(item.status)){
@@ -4830,7 +4855,7 @@ function editCaseModal(id){
   if(!closeModal(false,false,()=>editCaseModal(id)))return false;
   const preAcceptance=['ready','rejected'].includes(item.status),createAllowed=!preAcceptance&&canManageBranch(db,item,CURRENT_USER),label=workTypeName('case',item);
   const tasks=caseTasks(db,id);
-  caseEditorDraft={caseId:id,preAcceptance,caseSnapshot:JSON.stringify(item),tasksSnapshot:JSON.stringify(tasks),tasks:clone(tasks),requirementFiles:clone(workAttachments(item)),hierarchyView:{collapsed:[],requirements:[]}};
+  caseEditorDraft={caseId:id,preAcceptance,caseSnapshot:JSON.stringify(item),projectTreeSnapshot:canSupplementCaseProject(db,item,CURRENT_USER)?caseTransferSnapshot(db,item):null,tasksSnapshot:JSON.stringify(tasks),tasks:clone(tasks),requirementFiles:clone(workAttachments(item)),hierarchyView:{collapsed:[],requirements:[]}};
   batchWorkDraft={editorCaseId:id,parentId:id,fixedParentId:id,chooseParent:false,rows:[],expandedCaseIds:new Set(),collapsedRowIds:new Set(),requirementExpandedIds:new Set(),filesLoading:false,submitting:false};
   templateDraft=clone(tasks);
   const basic=`<section><div class="fields">${inputField(label+'名称','name',item.name,'text',false,'required maxlength="80"')}${responsibilityOwnerField('case',item,label+'负责人')}${caseProjectField(item.project,false,true,item)}${inputField('开始日期','start',item.start,'date',false,'required')}${inputField('完成日期','due',item.due,'date',false,'required')}</div><p class="notice" id="workEditConfirmation" role="status"${preAcceptance?'':' hidden'}>${workEditConfirmationText(item,item.owner)}</p><div id="caseEditScheduleError" class="error" role="alert"></div>${workEditorChangeFields()}</section>`;
@@ -4855,6 +4880,8 @@ function updateCaseEditorPreview(){
     const fields={start,due,project:document.getElementById('dialogForm')?.elements?.namedItem('project')?.value??item.project};
     applyWorkDateBounds(document.getElementById('field-start'),document.getElementById('field-due'),caseDateParent(item,fields),fields,[...childCases(db,item.id),...templateDraft,...(batchWorkDraft?.editorCaseId?batchWorkDraft.rows.filter(row=>row.parentId===item.id):[])]);
     validateNestedDates(db,item,{start,due});
+    validateCaseProjectDates(db,fields,fields.project);
+    if(fields.project!==(item.project||'')){const reason=caseTransferBlockReason(db,item,fields.project,CURRENT_USER,'case',fields);check(!reason,reason);}
     editedTaskPlans(templateDraft,caseEditorDraft.tasks,start,due);
     document.getElementById('caseEditScheduleError').textContent='';
   }catch(error){document.getElementById('caseEditScheduleError').textContent=error.message;}
@@ -4878,7 +4905,11 @@ function applyCaseEditorChanges(id,data,dueReasons={}){
   const changed=Object.keys(current).some(key=>Object.hasOwn(data,key)&&JSON.stringify(values[key])!==JSON.stringify(['name','background','goal','completionStandard'].includes(key)?String(current[key]||'').trim():current[key]));
   let projectId=Object.hasOwn(data,'project')?data.project:instance.project||'';
   check(typeof projectId==='string','请选择有效的所属 Project');
-  check(projectId===(instance.project||''),'Case编辑页不能变更Project归属，请由Project负责人在Project编辑页转入未归属Case');
+  const projectChanged=projectId!==(instance.project||'');
+  if(projectChanged){
+    const reason=caseTransferBlockReason(db,instance,projectId,CURRENT_USER,'case',values);check(!reason,reason);
+    check(!editor||editor.projectTreeSnapshot===caseTransferSnapshot(db,instance),'Case工作树已变化，请重新打开后补选Project');
+  }
   validateCaseProjectDates(db,values,projectId);
   if(['ready','rejected'].includes(instance.status)){
     check(!children?.rows.length,'接受前不能新增下级工作');
@@ -4891,11 +4922,11 @@ function applyCaseEditorChanges(id,data,dueReasons={}){
   if(editor)editedTaskPlans(templateDraft,caseTasks(db,id),values.start,values.due);
   const ownerChanged=values.owner!==instance.owner;
   if(ownerChanged)requireAssignmentTarget(db,CURRENT_USER,'case',instance,values.owner);
-  if(changed&&Object.keys(current).some(key=>key!=='owner'&&JSON.stringify(values[key])!==JSON.stringify(current[key]))){
+  if(projectChanged||changed&&Object.keys(current).some(key=>key!=='owner'&&JSON.stringify(values[key])!==JSON.stringify(current[key]))){
     const basicValues={name:values.name,owner:instance.owner,start:values.start,due:values.due,goal:values.goal,...(Object.hasOwn(data,'background')?{background:values.background}:{}),...(Object.hasOwn(data,'completionStandard')?{completionStandard:values.completionStandard}:{}),...(Object.hasOwn(data,'requirementFiles')?{requirementFiles:values.requirementFiles}:{})};
     editCase(db,id,basicValues,CURRENT_USER,dueReasons['case:'+id],projectId);
   }
-  if(projectId!==(instance.project||'')){moveCase(db,id,projectId,CURRENT_USER);if(projectId)db.selectedProject=projectId;}
+  if(projectChanged)db.selectedProject=projectId;
   if(editor)saveCaseTaskList(db,id,templateDraft,CURRENT_USER,editor.tasksSnapshot,dueReasons);
   if(children?.rows.length)createNestedBatch(db,id,children.rows,CURRENT_USER);
   if(ownerChanged)assignWork(db,'case',id,values.owner,data.assignmentReason||'编辑Case时调整负责人',CURRENT_USER);
@@ -5035,7 +5066,7 @@ function newCaseModal(templateId='',templateVersion=null,flowDraft=null,projectO
   const request={templateId,templateVersion,flowDraft:flowDraft===null?null:clone(flowDraft),projectOverride,equipmentId,referenceSource:referenceSource?clone(referenceSource):null};
   if(!confirmCaseCreationExit(false,()=>newCaseModal(templateId,templateVersion,flowDraft,projectOverride,equipmentId,savedDraft,referenceSource,skipDraftCheck,templateTree)))return false;
   if(savedDraft){templateId=savedDraft.templateId;templateVersion=savedDraft.templateVersion;flowDraft=savedDraft.tasks;}
-  const candidate=projectOverride===undefined?caseCreationProject():findProject(db,projectOverride),project=canManageProject(db,candidate,CURRENT_USER)?candidate:null;
+  const candidate=projectOverride===undefined?caseCreationProject():findProject(db,projectOverride),project=candidate?.status==='active'&&visibleTo(db,CURRENT_USER,'project',candidate)?candidate:null;
   const template=templateId?db.templates.find(item=>item.id===templateId):null;
   if(templateId&&!template&&!savedDraft)return toast('Case 模版不存在');
   const version=savedDraft?{version:savedDraft.templateVersion,tasks:savedDraft.tasks}:template?latestVersion(template):{version:null,tasks:[]};
@@ -5079,7 +5110,7 @@ function newCaseModal(templateId='',templateVersion=null,flowDraft=null,projectO
 }
 function caseDraftProjectField(value){
   const markup=caseProjectField(value).replace('class="field full"','class="field"'),project=findProject(db,value);
-  if(!value||canManageProject(db,project,CURRENT_USER))return markup;
+  if(!value||project?.status==='active'&&visibleTo(db,CURRENT_USER,'project',project))return markup;
   return markup.replace('</select>',`<option value="${escapeHtml(value)}" selected>原 Project 不可用或已锁定，请重新选择</option></select>`);
 }
 function caseCreationFields(){
@@ -5602,17 +5633,18 @@ function showGanttTooltip(event,id,kind='task'){
   target.hidden=false;moveGanttTooltip(event);
 }
 function hideGanttTooltip(){const target=document.getElementById('ganttHoverCard');if(target)target.hidden=true;}
-function ganttWindow(cases=ganttCases()){
+function ganttWindow(cases=ganttCases(),model=caseWorkspaceModel()){
   const caseIds=new Set(cases.map(instance=>instance.id));
-  const matched=new Set(caseWorkspaceMatches().map(item=>workspaceNode(item).key));
-  const dates=[...cases.filter(item=>matched.has('case:'+item.id)).flatMap(item=>[item.start,item.due].filter(validDate)),...caseWorkspaceMatches().filter(task=>task.caseId&&caseIds.has(task.caseId)).flatMap(task=>{const item=ganttTaskLifecycle(task);return [item.start,item.due,item.progressEnd].filter(validDate);})];
+  const dates=model.nodes.filter(node=>model.displayed.has(node.key)&&(node.kind==='case'?caseIds.has(node.item.id):caseIds.has(node.item.caseId))).flatMap(node=>{
+    const item=node.kind==='task'?ganttTaskLifecycle(node.item):node.item;return [item.start,item.due,item.progressEnd].filter(validDate);
+  });
   if(!dates.length){const start=shiftDate(db.today,-1);return {start,end:shiftDate(db.today,7),days:9};}
   const start=shiftDate(dates.sort()[0],-1),end=shiftDate(dates.at(-1),1);
   return {start,end,days:dayNumber(end)-dayNumber(start)+1};
 }
 function ganttHierarchyLabel(entry,model,meta){
   const node=entry.type==='path'?entry.chain[0]:entry.node,{item,kind}=node;
-  return `<div class="gantt-label">${workspaceGuides(entry)}<div class="workspace-name" style="padding-left:${entry.depth*22}px">${workspaceDisclosure(node,model)}${workTypeTag(kind,item)}<div class="workspace-name-content gantt-name-content"><button id="workspace-open-${kind}-${item.id}" class="link workspace-object-name" title="${escapeHtml(item.name)}" onclick="openWorkspaceObject('${kind}','${item.id}')">${escapeHtml(item.name)}</button><span class="gantt-${kind}-meta">${meta}</span></div></div></div>`;
+  return `<div class="gantt-label">${workspaceGuides(entry)}<div class="workspace-name" style="padding-left:${entry.depth*22}px">${workspaceDisclosure(node,model)}${workTypeTag(kind,item)}<div class="workspace-name-content gantt-name-content"><button id="workspace-open-${kind}-${item.id}" class="link workspace-object-name" title="${escapeHtml(item.name)}" onclick="openWorkspaceObject('${kind}','${item.id}')">${workspaceObjectName(node,model)}</button><span class="gantt-${kind}-meta">${meta}</span></div></div></div>`;
 }
 function mountCaseGantt(){
   if(!ui.ganttFullscreen)return;
@@ -5634,13 +5666,13 @@ function exitCaseGanttFullscreen(restoreFocus=true){
   if(scroll){scroll.scrollLeft=left;scroll.scrollTop=top;}if(restoreFocus)document.getElementById('workspaceGanttFullscreenButton')?.focus({preventScroll:true});
 }
 function caseGanttPage(){
-  const model=prepareCaseWorkspace(),cases=ganttCases(model),entries=caseWorkspaceEntries(model,false),{start,end,days}=ganttWindow(cases),cell=ui.ganttScale==='day'?38:16,width=days*cell,gridSize=ui.ganttScale==='day'?cell:cell*7,todayOffset=dayNumber(db.today)-dayNumber(start),todayPosition=todayOffset*cell+cell/2;
+  const model=prepareCaseWorkspace(),cases=ganttCases(model),entries=caseWorkspaceEntries(model,false),{start,end,days}=ganttWindow(cases,model),cell=ui.ganttScale==='day'?38:16,width=days*cell,gridSize=ui.ganttScale==='day'?cell:cell*7,todayOffset=dayNumber(db.today)-dayNumber(start),todayPosition=todayOffset*cell+cell/2;
   const nameWidth=Math.max(320,...model.nodes.map(node=>268+(caseAncestors(db,node.item.caseId||node.item.id).length-(node.kind==='case'?1:0))*22));
   let rows='';
   for(const entry of entries){
     const node=entry.type==='path'?entry.chain[0]:entry.node;
     if(node.kind==='case'){
-      const instance=node.item,matched=model.matched.has(node.key),periodValid=matched&&validDate(instance.start)&&validDate(instance.due)&&instance.due>=instance.start;
+      const instance=node.item,matched=model.displayed.has(node.key),periodValid=matched&&validDate(instance.start)&&validDate(instance.due)&&instance.due>=instance.start;
       const left=periodValid?(dayNumber(instance.start)-dayNumber(start))*cell:0,periodWidth=periodValid?(dayNumber(instance.due)-dayNumber(instance.start)+1)*cell:0;
       const meta=[ownWorkBlocker(instance)?`<span class="blocker-marker">${blockerLabel()}</span>`:'',late(instance)?`<span class="bad">已超期 ${elapsedDays(instance.due,db.today)} 天</span>`:'',statusInline(instance.status),escapeHtml(instance.owner)].filter(Boolean).join(' · ');
       const typeLabel=workTypeName('case',instance);
@@ -6557,7 +6589,7 @@ function noticeRulesModal(){
   const config=db.notification;modal('时间线提醒规则',`<div class="fields">${inputField('首次临期 · 提前天数','lead',config.lead,'number',false,'required min="2" max="30"')}${inputField('再次临期 · 提前天数','near',config.near,'number',false,'required min="1" max="29"')}${inputField('每日检查时点 · 小时','scanHour',config.scanHour,'number',false,'required min="0" max="23"')}</div>`,'保存',data=>handleOperation(()=>{requirePermission(db,CURRENT_USER,'settings');const lead=Number(data.lead),near=Number(data.near),scanHour=Number(data.scanHour);check(Number.isInteger(lead)&&Number.isInteger(near)&&lead>near&&near>0&&Number.isInteger(scanHour)&&scanHour>=0&&scanHour<=23,'提醒日期或检查时点无效');Object.assign(db.notification,{lead,near,scanHour});},'提醒规则已保存'));
 }
 function businessPermissionsHtml(){
-  return `<p class="notice">全员可见，按责任操作。同一用户在不同工作中可分别是负责人、创建人或普通用户，身份不是固定系统角色；不保留超级管理员代编辑业务对象的例外。</p><div class="table-scroll"><table class="role-table"><thead><tr><th>身份</th><th>可见范围</th><th>编辑与管理</th><th>完成与协同</th></tr></thead><tbody><tr><td>负责人</td><td>全部已保存Project、Case、subCase、Task及附件、评论、历史</td><td>Project负责人编辑本Project；Case／subCase负责人管理本级及下级；Task负责人编辑本Task，但改派须由上级Case负责人处理</td><td>仅当前对象负责人确认完成；进行中的工作由当前或上级Case负责人发布正式进展、登记／解决阻塞、调整信息看板</td></tr><tr><td>创建人（初始分配人）</td><td>同上</td><td>创建人固定不变；待接受、已拒绝的工作可修改及重新分配，上级须进行中；进行中后不因创建身份获得编辑权</td><td>后续改派人只留流转记录，不自动获得永久管理权</td></tr><tr><td>普通用户</td><td>同上；个人草稿、未保存修改及个人通知不公开</td><td>可新建Project、顶层Case；无责任关系时不可编辑、改派、完成或终止他人工作</td><td>未锁定工作可评论、回复及反馈问题，不能借全员可见登记正式阻塞；已完成、已终止工作只读</td></tr></tbody></table></div><p>Project负责人仅管理本Project基本信息及归属，不自动获得下属Case、Task的编辑权。新建Case仅能选择本人负责的进行中Project，也可先创建未归属Case。</p><p>转入仅由目标Project负责人操作：仅纳入进行中的未归属顶层Case，全部subCase、Task整体随行，日期须在目标Project范围内；无需Case负责人审批，保存后通知Case负责人并记录操作人、时间及目标Project。已归属Case不能转出、清空或跨Project转移，Case编辑页归属只读。保存时重新校验权限、状态、归属、日期及工作树版本，失败整批回滚。</p><p class="small muted">我负责／我分配仍按本人责任筛选；全员可见不改变个人工作分类。权限规则本期固定，生产身份鉴权与操作授权须在服务端落实；模版配置及演示工具不授予业务对象管理权。</p>`;
+  return `<p class="notice">全员可见，按责任操作。同一用户在不同工作中可分别是负责人、创建人或普通用户，身份不是固定系统角色；不保留超级管理员代编辑业务对象的例外。</p><div class="table-scroll"><table class="role-table"><thead><tr><th>身份</th><th>可见范围</th><th>编辑与管理</th><th>完成与协同</th></tr></thead><tbody><tr><td>负责人</td><td>全部已保存Project、Case、subCase、Task及附件、评论、历史</td><td>Project负责人编辑本Project；Case／subCase负责人管理本级及下级；Task负责人编辑本Task，但改派须由上级Case负责人处理</td><td>仅当前对象负责人确认完成；进行中的工作由当前或上级Case负责人发布正式进展、登记／解决阻塞、调整信息看板</td></tr><tr><td>创建人（初始分配人）</td><td>同上</td><td>创建人固定不变；待接受、已拒绝的工作可修改及重新分配，上级须进行中；进行中后不因创建身份获得编辑权</td><td>后续改派人只留流转记录，不自动获得永久管理权</td></tr><tr><td>普通用户</td><td>同上；个人草稿、未保存修改及个人通知不公开</td><td>可新建Project、顶层Case；无责任关系时不可编辑、改派、完成或终止他人工作</td><td>未锁定工作可评论、回复及反馈问题，不能借全员可见登记正式阻塞；已完成、已终止工作只读</td></tr></tbody></table></div><p>Project负责人仅管理本Project基本信息及归属，不自动获得下属Case、Task的编辑权。新建Case可选择任意可见的进行中Project，不要求本人负责，也可先创建未归属Case。</p><p>归入Project有两个入口：Project编辑页由目标Project负责人转入；Case编辑页由进行中的未归属顶层Case当前负责人补选任意可见的进行中Project。两个入口均将全部subCase、Task整体归入，日期须在目标Project范围内；无需对方负责人审批，不增加检查或待审核流程，沿用Case负责人通知并记录操作人、时间及目标Project。已归属Case不能转出、清空或跨Project转移；subCase继承且只读，待接受、已拒绝及已结束Case不开放补归属。保存时重新校验权限、状态、归属、日期及工作树版本，失败整次回滚。</p><p class="small muted">我负责／我分配仍按本人责任筛选；全员可见不改变个人工作分类。权限规则本期固定，生产身份鉴权与操作授权须在服务端落实；模版配置及演示工具不授予业务对象管理权。</p>`;
 }
 function projectForm(project={},prefix=''){
   const field=key=>prefix+key;
@@ -7585,8 +7617,8 @@ function showHelp(){
     <p>Case历史列入二期，一期隐藏Case中心入口并暂停历史查询页面；既有Case、历史数据和草稿保留。Case／Task详情中的统一流转记录及已完成、已终止工作的正常查看不受影响，原始历史快照数据不删除。</p>
     <p>创建、编辑、完成、终止和历史页面统一使用Case／subCase／Task标识。编辑subCase的标题、名称和负责人字段按当前层级显示，所属Project仍继承且只读。Case与subCase编辑窗口标题下直接显示名称和负责人，删除重复的正在编辑、类型与状态标识、所属位置完整路径、普通保存提示和基本信息小标题；等待接受、拒绝后重新分配或负责人变更等必要提示移至基本字段下按需显示。编辑页统一使用一个“内容清单”模块，已有subCase与Task都以无边框文字展示，通过最后一列“编辑”单独进入对应编辑页并独立保存；无编辑权限或已结束的工作仅提供“查看”。当前Case确认保存自身修改、行内新增草稿和清单中暂存的Task删除，不批量修改已有下级定义。必填星号只出现在实际编辑表单，名称、负责人、开始日期、完成日期、交付目标和完成标准标清；对接人、对接说明不标必填。编辑Task按基本信息、任务要求和附件分区，对接人、对接说明紧跟负责人，与名称及日期同排；任务要求只保留交付目标与完成标准。编辑中的附件随该工作确认保存，与详情页使用同一份列表。日期冲突明确指出对应工作，不自动重排；日期或负责人变更时才显示理由输入。取消、关闭或切换前检查未保存修改，独立保存的下级修改不随父级取消而撤销。历史快照只调整展示字段名称，不改写当时的名称、要求和流转记录。</p>
     <p>Project、Case／subCase详情统一采用当前工作信息和“内容清单”。Project仍只列直属Case；Case／subCase详情以当前节点为树根，完整展示自身后代，与编辑页保持相同父子关系、顺序、缩进和连接线，不混入父级或兄弟分支。默认展开，允许展开收起，Task为叶子节点，各状态均可查看；下级名称进入对应详情，“查看要求”在本行下方只读展开完整目标、完成标准、对接信息和参考附件。详情不增加编辑、新增或删除权限，页面级原有入口仍按原权限控制；进展只统计直属有效下级，查看返回保留展开状态。
-    新建Project只填写基本信息，目标与交付在新建和编辑时均必填。Project编辑仅向当前负责人开放，内容操作只保留转入Case，不提供新建Case。转入候选为全部未归属顶层Case；仅进行中允许选择，其他状态及日期不合规时显示禁选原因，超期、有阻塞不单独禁止。目标Project必须进行中，Case全部subCase和Task整体随行，下级状态及成果不重置。已归属Case不能转出、清空或跨Project转移，Case编辑页所属Project只读。
-    搜索复用Case中心的名称／负责人、显式搜索、Enter、清空及中文输入法保护，不嵌套表单、不触发Project保存，筛选保留已选项。选择仅暂存，保存时重新校验负责人、Project和Case状态、工作树归属及版本、全部日期；任一失败整批回滚，取消则不生效。保存成功通知Case负责人，记录操作人、时间及目标Project，并刷新统计和相关提醒。新建Case统一在Case中心，可先创建未归属Case，或直接选本人负责的进行中Project。标题操作区保留留白，长清单不单独限制纵向高度，窄容器仅在清单内横向滚动。</p>
+    新建Project只填写基本信息，目标与交付在新建和编辑时均必填。Project编辑仅向当前负责人开放，内容操作只保留转入Case，不提供新建Case。转入候选为全部未归属顶层Case；仅进行中允许选择，其他状态及日期不合规时显示禁选原因，超期、有阻塞不单独禁止。目标Project必须进行中，Case全部subCase和Task整体随行，下级状态及成果不重置。Case编辑另提供补归属入口：仅进行中的未归属顶层Case当前负责人可补选任意可见的进行中Project，不要求本人负责目标Project；已归属Case不能转出、清空或跨Project转移，subCase始终继承且只读。不新增Project负责人检查、审批、确认待办或待审核状态。
+    搜索复用Case中心的名称／负责人、显式搜索、Enter、清空及中文输入法保护，不嵌套表单、不触发Project保存，筛选保留已选项。两个归属入口都仅暂存选择，保存时重新校验对应负责人、Project和Case状态、工作树归属及版本、全部日期；任一失败整次回滚，取消则不生效。Case侧可同次手动修正根日期，已有下级采用最新保存值，不自动改期；同次新增下级继承新Project。保存成功沿用Case负责人通知，记录操作人、时间及目标Project，并刷新统计和相关提醒。新建Case统一在Case中心，可先创建未归属Case，或直接选任意可见的进行中Project。标题操作区保留留白，长清单不单独限制纵向高度，窄容器仅在清单内横向滚动。</p>
     <p>Case与subCase编辑页保持已确认的完整可见层级、八列摘要、浅灰辅助线及展开收起形式；详情页复用同一树形层级，列顺序为名称、负责人、下级进展、状态、开始日期、完成日期、要求，不设操作列，点击下级名称查看详情，展开箭头不触发跳转。状态标题与状态框保留8px留白，阻塞标识不挤压标题；要求标题与查看要求的文字同轴居中。仅名称及标签逐层缩进，其他列跨层对齐；深层缩进限制在名称区域内。已有工作的要求继续在本行下方只读展开，保留目标、完成标准、Task对接信息及附件查看和下载，不关闭编辑窗口；展开收起不算修改，并在重绘时保留。编辑清单展示当前节点并标注“当前编辑”，subCase同时说明直属上级；当前名称、负责人和日期摘要随上方表单更新。有权限的Case／subCase行提供“＋新增下级”，新工作归属所在行，Task不提供新增入口。已有下级独立编辑、独立保存，不在父级表单中批量修改已有工作的定义；行内新增草稿随当前编辑页确认保存。直属待接受、从未开始Task仍可暂删，取消放弃未确认删除，深层已有Task在其直属父级编辑页删除；已有前置引用先独立解除。待接受、已拒绝及只读分支不放开原有新增、执行或编辑权限，父级取消不撤销下级独立保存。未保存提示、字段校验、附件、定位、删除和原子回滚规则不变。</p>
     <p>编辑页内容清单右上角及Case／subCase行内的“新增下级”不再打开更深一层新增弹窗。默认Task，在所选分支直属Task末尾新增；切换为subCase后移到该分支最后一个同级subCase之后、直属Task之前，不改变上下级归属。每个直属分支先展示subCase、再展示Task；切换类型后重新滚动并聚焦名称，保留通用字段与参考附件，已有下级的subCase不可切换为Task。subCase新行适当收窄名称显示宽度，类型、名称、负责人、开始日期、完成日期、新增下级和移除按钮保持同一行，下一行仅为“目标与要求”展开入口；附件仍在展开区内，空间不足时在清单内横向滚动，不缩短名称内容。复用已有subCase新增行的字段、目标与要求展开区、参考附件和移除方式；自动展开相关分支，滚动并聚焦新行名称。新增行仅为当前编辑页草稿，随本页“确认”与当前工作修改、允许的Task删除一起校验并保存，失败全部回滚且保留填写，定位对应行和字段。已有下级仍单独确认保存，上级确认不会补存其他页面未保存的编辑。不做父子草稿联动或自动暂存；关闭、取消或切换前如有未保存内容，提示“有未保存的修改”“离开后，本次修改及新增的下级将不会保存。”，仅提供“继续编辑”和“不保存并离开”。继续编辑保留当前填写，明确不保存才执行原离开动作；无修改不提示。日期、权限、分配、待接受与结束只读规则保持不变。</p>
     <p>新增或切换类型后的定位以整条新增行的基本信息及“目标与要求”入口为目标，而非只露出名称输入框；先完成展开与排序，再调整滚动并聚焦名称，上下留出空隙并短暂浅色提示。编辑页新增行宽度不超出清单可视区域，电脑宽度下完整露出操作按钮；窄窗口在行内横向滚动，优先露出名称。已展开的长要求内容不强求全部进入视野。</p>
@@ -7597,6 +7629,7 @@ function showHelp(){
     <p>已有对接人及对接说明控件的Task新增、编辑、Case编辑的Task表和模版实例工作行统一紧凑同排：名称、负责人、对接人、对接说明、开始日期、完成日期，要求和移除操作保留在同行对应位置；新增行的类型选择保留，Case编辑行不重复显示类型胶囊。对接人统一使用人员下拉框，可保持未选择或清空；已有名单外的历史姓名保留，不因编辑或恢复草稿而丢失。对接人、对接说明标签不再显示“（可选）”，但仍为非必填。对接人与负责人等宽；名称和对接说明可压缩，超长单行省略，悬停显示当前完整内容并自动换行，不截断实际保存值。已有移除按钮改为常显图标，不依赖悬停，不添加删除悬浮提示；原有删除限制及确认规则不变。没有对接控件的subCase、公共模版定义及只读详情不因对接字段调整。</p>
     <p>我的工作中“我负责”和“我分配”的卡片统一将Case、subCase、Task及Project类型胶囊放在名称前，与名称同一行；胶囊不压缩，长名称单行省略并悬停查看全文，状态仍独立位于右上角。卡片不再常驻完整上级路径及独立所属Project行，也不展示直属subCase或Task数量；下级结构和数量在详情页的内容清单或树结构查看。subCase和Task仅在标题下一行显示直属上级，按实际类型标注“所属Case”或“所属subCase”，所属名称使用不可点击的灰色文字，仅说明归属；悬停或聚焦时仍通过完整归属提示查看Project及全部祖先路径。卡片沿用“查看详情”进入当前工作，上下级跳转保留在详情页的层级导航中。顶层Case不显示上级行，其标题前的类型标识保留完整归属提示；Project卡片不重复显示“Project整体工作”，无上级行时不留空白。卡片移除待填写结论、附件数量和等待原因等辅助信息，相关操作及内容保留在详情中。存在重要更新时仅显示暖橙色（#C45116）、500字重的“有重要更新”文字，无底色、图标、数量、链接跳转、悬停交互或未读红点；没有更新时不留空提示行。重要更新的选择、权限及详情中的来源定位保持不变。长上级名称单行省略，不在卡片之间增加树形缩进或连接线；手机端仍可通过详情查看完整关系。Project筛选、卡片排序分页、状态、超期与风险判断、权限及返回位置不变。</p>
     <p>所有Case统一，不需要选择类型。根Case和subCase均可先不拆解，也可同时包含subCase与Task。没有下属工作不代表完成；由当前工作负责人填写结果或结论，说明满足目标与完成标准后完成。有有效下属工作时，须先完成这些工作并解决阻塞。验证目标可用不可行结论结束；未达成交付目标而放弃应终止，不能用完成掩盖。</p>
+    <p>Case中心搜索命中Case／subCase时，列表与甘特图展示该节点及完整可见下级分支，各状态后代均随行；命中Task只展示该Task及必要来源上级，不带出兄弟。直接命中的名称柔和高亮，未命中的后代和来源上级不高亮。重叠分支去重。看板仅统计直接命中工作，不统计未命中随行后代或来源上级；点击看板筛选命中对象，其分支仍完整展示。列表说明搜索命中数、分支工作数和当前展开显示数，甘特坐标包含随行工作的全部周期与进展。未提交输入不改变结果，无搜索时沿用原筛选规则。</p>
     <p>Case中心统一查看Case、subCase与Task，移除“类型”文字和Case／Task选择按钮，不再应用或恢复遗留类型筛选。删除筛选按钮、弹窗及其中的负责人选择、Case范围选择和阻塞勾选功能，不再应用遗留的负责人精确筛选。主搜索为一体式搜索框：左侧内嵌“名称／负责人”下拉，默认名称，不提供全部；以浅色竖线分隔输入区，右侧内嵌可点击的放大镜搜索图标，保留“搜索”悬停提示及无障碍名称，不再显示独立文字按钮。有输入内容时才显示内嵌清空“×”，与搜索图标留出间隔。名称仅匹配Case／subCase／Task名称，负责人仅匹配当前工作负责人，不匹配创建人、分配人、历史负责人、上级名称或上级负责人。沿用不区分大小写的包含匹配。输入及范围选择只更新待提交内容并同步占位文字，不检索或重新渲染列表；点击搜索图标或按Enter后去除首尾空白并应用，中文输入法选词的Enter不提交。提交前保留上一次结果及统计，切换状态或视图不会自动提交。清空“×”立即撤销已提交及待提交关键词，保留搜索范围、状态、风险、来源Case及Project等条件；重置全部恢复空搜索与默认名称范围。列表与甘特图共享已提交搜索和待提交内容，详情返回保留二者，普通导航或新的来源范围入口不携带旧搜索草稿。指标依次为进行中、已完成、已终止、超期、有阻塞，五张卡片统一单选，点击另一张替换当前状态或风险条件，再次点击已选卡片取消，最多一张高亮；最后一张仅显示文字和项数，不显示阻塞图标，其他位置的阻塞图标保留。有阻塞按实际存在未解决阻塞的工作去重，不把无自身阻塞的上级重复计入。单选不改变统计口径，同一工作可分别计入超期与有阻塞，数量不相加作为风险总数。卡片数量按当前可见来源范围及已提交搜索统计，不因选中卡片而缩小其他卡片数量。旧叠加状态恢复时仅保留一项，优先保留有阻塞、其次超期、最后首个业务状态；待接受、已拒绝等真实状态和操作不变。列表与甘特图共用单选条件及来源范围；来源Project／Case说明与清除入口保留，Project风险明细可继续限定工作树，不提供新的手动Case范围选择。清除全部条件会清除状态、两项风险及来源Case，保留搜索和Project来源范围，Project来源可单独清除。上级来源节点不计入命中数量，展开收起不影响数量；树结构不使用这些条件，当前Case选择器保留，切回后搜索草稿和单选条件仍保留。查看详情返回保留各视图状态，不单独显示Task分配统计区。</p>
     <p>创建入口按页面职责收敛：Case中心仅保留“＋新建Case”，点击直接创建顶层Case，不再显示新建类型菜单；已有Case的subCase与Task统一通过“详情 → 编辑 → 新增下级”进入新增窗口，详情内容清单不再提供新增按钮，编辑清单保留当前Case及各可操作分支的新增入口。模板创建从“Case模版库”选择模板进入。进入新增前沿用未保存编辑确认，取消继续编辑，确认放弃后才打开新增，不静默丢失修改。新增窗口不展示顶部标题，保留右上角关闭按钮及无障碍名称，默认一条subCase，顶部“＋新增”添加当前Case的直接下级，已有subCase卡片内的“新增下级”添加对应分支的直接下级，每条可切换Task或subCase。不展示所属Case背景或完整路径，新增位置由当前Case名称和分支卡片明确区分。Task行的类型、名称、负责人、对接人、对接说明、开始日期、完成日期及常显移除图标紧凑同排；subCase没有对接字段，保持原排布，窄屏仅在基本信息行内横向滚动。目标与要求默认收起，保留红色必填标识，漏填时自动展开；添加条目或上传附件不会重置当前可见条目的展开状态。新增点击创建或创建N项工作后直接校验并整批保存；保存时禁用提交并防止重复创建，失败不留下部分记录，保留填写和附件以便修正或重试。日期、权限、附件校验、未保存提醒和分配给他人后的接受流程不变。Task详情不提供创建入口，Project保留仅新建本Project顶层Case的快捷入口。普通新建Case不提供模板选择；原有带Task的草稿恢复到模板／批量配置流程，保留草稿、配置和派发前确认。</p>
     <p>普通新建Case在基本信息和目标要求下方提供可选内容清单，复用详情新增的同行字段、类型切换、“×”移除、要求和附件功能。初始清单为空，顶部新增默认添加当前Case的直属subCase，可切换Task；每张subCase卡片在完成日期后同一行提供“＋新增下级”，名称输入区适当缩短，默认subCase并可继续递归添加，Task不显示新增入口且保留原字段布局。有下级才显示展开箭头，名称区域通过缩进和轻量辅助线表达层级，其余字段不逐层缩窄；不展示已有工作分支。已有下级的subCase不能切换Task，移除分支前确认其全部下级范围。新增按钮右侧实时显示“直接新增到当前Case：当前Case名称”，名称未填写时不显示空冒号。每项工作日期独立填写并校验自己的直属上级范围，修改上级日期后同步更新限制但不自动修改下级日期。当前Case、全部层级及附件可一起暂存和恢复，旧平级草稿仍兼容；取消时统一保护，折叠本身不算修改，错误展开对应祖先并定位字段。附件读取期间不能增删分支、切换类型、创建、暂存或关闭。沿用创建前确认，修改字段、层级或附件后须重新确认；最终一次保存Case及全部下级，任一项失败不创建任何工作，也不移除已有草稿。父Case未接受时，下级不能提前开始；本人及他人的接受规则与模版结构创建共用，模版与历史批量流程不改变。</p>
@@ -7609,7 +7642,7 @@ function showHelp(){
     <p>甘特图左侧沿用列表的完整父子层级、22px逐级缩进、竖线与折角、类型胶囊、名称字重和展开箭头；每个分支内先展开subCase及其下级，再展示该父级的直属Task，整个分支保持连续。筛选未命中的上级逐行保留，不压缩为横向来源路径，不计入统计且不绘计划条。名称下方只保留负责人、状态、超期／阻塞和Task时间提示，不显示第N层、直属工作数量或来源路径；去除Task前重复的彩条和大状态图标。名称区按深度留宽，名称过长省略并悬浮查看，左侧与时间条逐行对齐。列表的Task平铺及名称下方来源保持原样。</p>
     <p>甘特图标题后不显示Case／subCase／Task数量，也不提供模块内重复的范围下拉框；进入时沿用来源Project／Case范围，可从来源说明清除，不再通过筛选面板手动选择。模块右上角提供与树结构一致的全屏／还原图标，点击放大整个甘特图模块，再次点击或按Esc退出；放大后仍可切换日／周、展开收起和查看各类工作的悬浮信息，保留当前条件与滚动位置。标题为“甘特图”，左侧表头为“名称 / 负责人”。Case与subCase统一使用1px灰蓝色空心虚线框，无填充、内部文字或百分比，表示各自填写的开始至完成日期范围，而非下级Task进度汇总；类型和层级由左侧标签区分，图例同步。Case／subCase与Task复用同一悬浮卡片、即时显示、鼠标跟随定位、边缘避让和全屏容器；字段依次为类型与名称、负责人、状态、开始日期、完成日期、时间说明、本级阻塞（如有）及底部日期提示。三类悬浮卡片均不展示来源，由左侧完整层级说明归属；其他页面的来源信息保持不变。Case／subCase显示“计划范围”，Task保留“时间进度”。底部提示依据本级真实日期和状态，已结束且缺少完成记录时仅显示真实状态，不推测执行进度或继续累计超期。离开计划框、滚动或点击查看详情时隐藏卡片。甘特图不提供类型按钮，列表的Case类型继续包含各层级subCase。删除甘特图底部小字说明，不新增替代页脚；日／周、业务状态、日期、Task执行条及提前／超期规则不变。</p>
     <p>Case、subCase和Task详情统一将阻塞模块紧挨附件模块上方展示，仅移动阻塞，其他模块的相对顺序不变；评论和流转记录不随阻塞前移。阻塞新增、处理、已解决记录、定位入口及权限规则保持不变。Project详情没有独立阻塞和附件模块，不额外新增。</p>
-    <p>全员可查看已保存工作及交流；未锁定工作允许评论和回复，正式进展、阻塞登记与解决、信息看板置顶由当前或上级Case负责人管理。只有当前工作负责人可完成交付，Case负责人不能代替下级完成，Project负责人不自动获得下属编辑权。已结束工作只读。未解决阻塞在实际节点记录，完成校验仍检查有效下属及未解决阻塞。只有具备本工作编辑权的人员可以上传附件，上传即保存并留记录，无需审核。仅未归属的进行中顶层Case可由目标Project负责人整体转入，subCase和Task不单独转移。</p>
+    <p>全员可查看已保存工作及交流；未锁定工作允许评论和回复，正式进展、阻塞登记与解决、信息看板置顶由当前或上级Case负责人管理。只有当前工作负责人可完成交付，Case负责人不能代替下级完成，Project负责人不自动获得下属编辑权。已结束工作只读。未解决阻塞在实际节点记录，完成校验仍检查有效下属及未解决阻塞。只有具备本工作编辑权的人员可以上传附件，上传即保存并留记录，无需审核。未归属的进行中顶层Case可由目标Project负责人转入，或由当前Case负责人在Case编辑页补归属，subCase和Task整体继承，不单独转移。</p>
     <p>Case、subCase和Task详情页的信息看板采用加大卡片：增加内边距及卡片高度，正文由两行增加至最多六行；阻塞按问题描述、思路、解决方案及解决后的效果与结论排列，思路、解决方案与结论各最多展示两行并保留换行。旧记录缺少思路时显示未填写，不改写原数据。卡片高度随内容增加，来源入口位于底部，可查看完整原文。默认仍仅展示最新置顶的两条，展开全部后的卡片使用相同样式；窄屏上下排列，不改变置顶顺序及权限。</p>
     <p>树结构卡片宽300像素，高度按实际内容自适应，取消固定高度及标题预留空行，底部只保留12像素内边距；名称16像素且最多两行，负责人、状态、类型及进展使用13像素文字，日期14像素。类型与负责人同行，下级进展横向排列，叶节点不保留展开按钮的占位。长名称及负责人保留完整悬停提示，状态、阻塞和超期提示不隐藏。横向按每张卡片的实际高度排列，纵向按各层最高卡片预留下一层位置，连线与选中定位均使用实际尺寸，避免高低不同的卡片重叠。初始按100%阅读，可通过100%按钮恢复清晰比例，适应画布用于查看整体关系；保留拖动、展开收起、全屏及详情返回状态，不改变列表和甘特图的样式或数据。</p>
     <p>Case与subCase详情页标题旁分别展示本级与下属阻塞。本级有未解决阻塞时保留阻塞图标并显示本级有阻塞；下属汇总仅展示文字，不重复添加图标，例如下属有阻塞共计3个：包含1个subCase、2个Task，按全部下属层级的工作去重，不按阻塞记录条数计数。当前Case不计入下属总数，没有自身阻塞的上级不因子项阻塞而重复计数；仅统计有权查看且未完成、未终止、未拒绝的工作，已解决记录不计入。分类为零时省略，全部为零则不显示下属汇总。本级状态、其他列表与树节点的自身阻塞标记、完成校验及筛选口径不变。</p>
