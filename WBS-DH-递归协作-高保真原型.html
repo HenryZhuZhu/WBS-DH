@@ -1391,6 +1391,11 @@ input[data-full-text]:focus{text-overflow:clip}
 @media(max-width:900px){.detail-sheet-header:has(.case-overview-fields)>.detail-header-summary{width:100%;margin-left:0}.detail-header-summary>.case-overview-fields{margin-left:0;margin-right:0}}
 .workspace-search-hit{background:#fff0b3;color:inherit;border-radius:3px;padding:1px 3px;box-decoration-break:clone}
 .workspace-search-caption{font-size:12px;color:var(--muted);margin:0 0 8px}
+.case-result-metrics{margin:16px 0}
+.case-result-metrics .workspace-status-metrics{margin:8px 0;grid-template-columns:repeat(6,minmax(144px,1fr));overflow-x:auto;padding:2px}
+.case-result-metrics .metric-types{display:block;color:var(--muted);font-size:11px;line-height:1.6;margin-top:8px;font-variant-numeric:tabular-nums}
+.workspace-context-row .workspace-object-name{color:var(--muted)}
+.gantt-case.is-context .workspace-object-name{color:var(--muted)}
 </style>
 </head>
 <body>
@@ -3607,7 +3612,7 @@ function workspaceCreateControl(parentId='',buttonId='workspaceCreateButton'){
   return `<div class="workspace-create"><button id="${escapeHtml(buttonId)}" type="button" class="primary" ${can('caseEdit')?'':'disabled'} onclick="workspaceCreateModal()">${icon('plus')} 新建Case</button></div>`;
 }
 function caseWorkspaceHead(){return pageHead('Case中心','',`<button onclick="openTemplates()">${icon('template')} Case模版库</button>${PROTOTYPE_FEATURES.caseHistory?`<button onclick="openCaseHistory()">${icon('clock')} Case历史</button>`:''}`,'','','',workspaceCreateControl());}
-const caseMetricLabels={all:'Case 总数',ready:'待接受 Case',active:'进行中 Case',done:'已完成 Case',rejected:'已拒绝 Case',overdue:'超期 Case',blocked:'有阻塞工作',blockedOverdue:'超期且有阻塞工作',terminated:'已终止 Case'};
+const caseMetricLabels={all:'全部工作',ready:'待接受工作',active:'进行中工作',done:'已完成工作',rejected:'已拒绝工作',overdue:'超期工作',blocked:'有阻塞工作',blockedOverdue:'超期且有阻塞工作',terminated:'已终止工作'};
 function caseStatusValues(value=ui.filter){return value?value.split(','):[];}
 function selectedCaseMetric(values={overdue:ui.caseOverdue,blocked:ui.caseBlocked,status:ui.filter}){return values.blocked?'blocked':values.overdue?'overdue':values.status||'all';}
 function setCaseMetric(value){workspaceMetric(value);document.querySelector(`[data-case-metric="${value}"]`)?.focus({preventScroll:true});}
@@ -3751,9 +3756,17 @@ function closeWorkspaceFilter(restoreFocus=true){
 }
 function positionWorkspaceFilter(){positionAnchoredPopover(document.querySelector('.workspace-filter-popover'),workspaceFilterState?.anchor);}
 function caseWorkspaceMetrics(){
-  const items=caseWorkspaceBase(),keys=['active','done','terminated','overdue','blocked'];
-  const count=key=>items.filter(item=>workMatchesMetric(item,key)).length;
-  return `${ui.query.trim()?'<p class="workspace-search-caption">仅统计搜索命中项；筛选命中对象后保留其完整下级分支。</p>':''}<div class="workspace-status-metrics" style="--columns:5" aria-label="工作状态与风险指标，单选，再次点击取消">${keys.map(key=>`<button class="metric" data-case-metric="${key}" aria-pressed="${selectedCaseMetric()===key}"${['blocked','overdue'].includes(key)?` title="${key==='blocked'?'按自身有未解决阻塞的工作去重':'按超期工作统计'}，单选，再次点击取消；两项数量可重叠"`:''} onclick="setCaseMetric('${key}')"><div class="muted">${key==='blocked'?'有阻塞':key==='overdue'?'超期':statusLabels[key]}</div><div class="number${['overdue','blocked'].includes(key)?' bad':''}">${count(key)}<small>项</small></div></button>`).join('')}</div>`;
+  const items=caseWorkspaceBase(),keys=['active','rejected','done','terminated','overdue','blocked'];
+  const cards=`<div class="workspace-status-metrics" style="--columns:6" aria-label="工作状态与风险筛选，单选，再次点击取消">${keys.map(key=>{
+    const risk=['overdue','blocked'].includes(key),records=items.filter(item=>workMatchesMetric(item,key)),label=key==='blocked'?'有阻塞':key==='overdue'?'超期':statusLabels[key];
+    return `<button type="button" class="metric" data-case-metric="${key}" aria-pressed="${selectedCaseMetric()===key}" title="${label}：按工作自身判断，点击仅显示符合条件的节点；来源上级不计数${risk?'；风险数量可重叠，不与状态数量相加':''}" onclick="setCaseMetric('${key}')"><div class="muted">${label}</div><div class="number${risk?' bad':''}">${records.length}<small>项</small></div><span class="metric-types">${workspaceTypeCounts(records)}</span></button>`;
+  }).join('')}</div>`;
+  return `<section class="case-result-metrics" aria-label="当前结果范围统计与筛选"><div class="workspace-search-caption">${workspaceResultScope()}。按工作节点计数，不代表工作量或整体完成率。</div><div class="workspace-search-caption">当前查看：${caseMetricLabels[selectedCaseMetric()]} · 符合条件 ${caseWorkspaceMatches().length} 项 · 来源上级不计入统计。待接受工作保留在总数中；超期、有阻塞为可重叠风险，不与状态数量相加。</div>${cards}</section>`;
+}
+function workspaceTypeCounts(items){return `Case ${items.filter(item=>!item.caseId&&!item.parentCaseId).length} · subCase ${items.filter(item=>!item.caseId&&item.parentCaseId).length} · Task ${items.filter(item=>item.caseId).length}`;}
+function workspaceResultScope(){
+  const items=caseWorkspaceBase();
+  return `${ui.query.trim()?`搜索命中 ${caseWorkspaceSearchMatches().length} 项 · 当前分支共`:'当前范围共'} ${items.length} 项工作（${workspaceTypeCounts(items)}）`;
 }
 function caseScopeControls(){
   return caseWorkspaceToolbar();
@@ -3782,11 +3795,23 @@ function caseHeaderBlockers(item){
   return own+(total?`<span class="blocker-marker case-descendant-blockers" title="统计全部下属层级，按有未解决阻塞的工作去重，不包含本级和已完成、已终止、已拒绝的工作">${escapeHtml('下属有阻塞共计'+total+'个：包含'+parts.join('、'))}</span>`:'');
 }
 function workspaceNode(item){const kind=item.caseId?'task':'case';return {item,kind,key:kind+':'+item.id,parent:item.caseId||item.parentCaseId||''};}
-function caseWorkspaceBase(){
-  normalizeCaseWorkspaceFilters();
+function caseWorkspaceSearchMatches(){
   const scope=ui.ganttCaseId?new Set(caseBranch(db,ui.ganttCaseId).map(item=>item.id)):null,query=ui.query.trim().toLowerCase();
   const fields=caseSearchScopes[ui.caseSearchField].fields;
   return [...listCases(),...listTasks()].filter(item=>(!scope||scope.has(item.caseId||item.id))&&(!query||fields.some(field=>String(item[field]||'').toLowerCase().includes(query))));
+}
+function caseWorkspaceBase(){
+  normalizeCaseWorkspaceFilters();
+  const hits=caseWorkspaceSearchMatches();
+  if(!ui.query.trim())return hits;
+  const all=[...listCases(),...listTasks()],children=new Map(),included=new Set(hits.map(item=>workspaceNode(item).key));
+  for(const item of all){const parent=item.caseId||item.parentCaseId||'';if(!children.has(parent))children.set(parent,[]);children.get(parent).push(item);}
+  const pending=hits.filter(item=>!item.caseId).map(item=>item.id),visited=new Set();
+  while(pending.length){
+    const id=pending.pop();if(visited.has(id))continue;visited.add(id);
+    for(const child of children.get(id)||[]){included.add(workspaceNode(child).key);if(!child.caseId)pending.push(child.id);}
+  }
+  return all.filter(item=>included.has(workspaceNode(item).key));
 }
 function normalizeCaseWorkspaceFilters(){
   ui.caseKind='';
@@ -3797,20 +3822,12 @@ function normalizeCaseWorkspaceFilters(){
 function caseWorkspaceMatches(){const items=caseWorkspaceBase(),statuses=caseStatusValues();return items.filter(item=>(!statuses.length||statuses.includes(item.status))&&(!ui.caseOverdue||late(item))&&(!ui.caseBlocked||ownWorkBlocker(item)));}
 function caseWorkspaceModel(items=caseWorkspaceMatches(),availableCases=listCases(),availableTasks=listTasks()){
   const all=[...availableCases,...availableTasks].map(workspaceNode),byKey=new Map(all.map(node=>[node.key,node])),matched=new Set(items.map(item=>workspaceNode(item).key)),displayed=new Set(matched);
-  if(ui.query.trim()&&ui.caseView!=='tree'){
-    const children=new Map();
-    for(const node of all){if(!children.has(node.parent))children.set(node.parent,[]);children.get(node.parent).push(node);}
-    const pending=items.filter(item=>!item.caseId).map(item=>item.id),visited=new Set();
-    while(pending.length){
-      const id=pending.pop();if(visited.has(id))continue;visited.add(id);
-      for(const child of children.get(id)||[]){displayed.add(child.key);if(child.kind==='case')pending.push(child.item.id);}
-    }
-  }
+  const searchHits=new Set(ui.query.trim()&&ui.caseView!=='tree'?caseWorkspaceSearchMatches().map(item=>workspaceNode(item).key):[]);
   const required=new Set(displayed);
   for(const item of items)for(const parent of caseAncestors(db,item.caseId||item.id))if(byKey.has('case:'+parent.id))required.add('case:'+parent.id);
   const nodes=all.filter(node=>required.has(node.key)),children=new Map();
   for(const node of nodes){const parent=required.has('case:'+node.parent)?'case:'+node.parent:'';if(!children.has(parent))children.set(parent,[]);children.get(parent).push(node);}
-  return {nodes,byKey,matched,displayed,required,children,roots:children.get('')||[]};
+  return {nodes,byKey,matched,displayed,searchHits,required,children,roots:children.get('')||[]};
 }
 function workspaceExpanded(node){return node.kind==='case'&&(ui.caseView==='tree'?ui.caseGraph.expanded:ui.caseExpanded).includes(node.item.id);}
 function workspaceChildren(node,model){return model.children.get(node.key)||[];}
@@ -3877,7 +3894,7 @@ function caseSourceBreadcrumbs(caseId){
 }
 function workspaceObjectName(node,model){
   const name=escapeHtml(node.item.name);
-  return ui.query.trim()&&ui.caseView!=='tree'&&model.matched.has(node.key)?`<mark class="workspace-search-hit" aria-label="搜索命中：${name}">${name}</mark>`:name;
+  return model.displayed.has(node.key)&&model.searchHits.has(node.key)?`<mark class="workspace-search-hit" aria-label="搜索命中：${name}">${name}</mark>`:name;
 }
 function caseWorkspaceTable(model){
   if(!model.matched.size)return workspaceEmpty();
@@ -3888,7 +3905,7 @@ function caseWorkspaceTable(model){
   }).join('');
   const count=entries.filter(entry=>entry.type==='work').length,nameWidth=Math.max(300,268+Math.max(0,...entries.map(entry=>entry.depth))*22);
   const columns=[nameWidth,84,148,148,116,116,172];
-  return `<div class="table-scroll"><table class="case-list workspace-case-list" style="min-width:${columns.reduce((total,width)=>total+width,0)}px"><colgroup>${columns.map(width=>`<col style="width:${width}px">`).join('')}</colgroup><thead><tr><th>Case名称</th><th>负责人</th><th>下级进展</th><th>Case 状态</th><th>开始日期</th><th>完成日期</th><th>所属 Project</th></tr></thead><tbody>${rows}</tbody></table></div><div class="summary-line">${ui.query.trim()?`搜索命中 ${model.matched.size} 项 · 分支工作 ${model.displayed.size} 项 · 已显示 ${count} 项（不含来源上级）`:`${model.matched.size} 项${count<model.matched.size?' · 已显示 '+count+' 项':''} · 上级节点不计入结果`} · 下级进展仅统计有效直属工作</div>`;
+  return `<div class="table-scroll"><table class="case-list workspace-case-list" style="min-width:${columns.reduce((total,width)=>total+width,0)}px"><colgroup>${columns.map(width=>`<col style="width:${width}px">`).join('')}</colgroup><thead><tr><th>Case名称</th><th>负责人</th><th>下级进展</th><th>Case 状态</th><th>开始日期</th><th>完成日期</th><th>所属 Project</th></tr></thead><tbody>${rows}</tbody></table></div><div class="summary-line">当前符合条件 ${model.matched.size} 项 · 已显示 ${count} 项 · 来源上级不计入统计 · 下级进展仅统计有效直属工作</div>`;
 }
 function caseWorkspaceOptions(selected=ui.ganttCaseId,placeholder='全部 Case／subCase'){
   const items=listCases(),ids=new Set(items.map(item=>item.id)),ordered=[];
@@ -7599,7 +7616,7 @@ function showHelp(){
     <p>待接受、已拒绝的Case、subCase与Task统一从“编辑”进入，主按钮为“确认”，另一个为“取消”。仅创建人（初始分配人）或上级Case负责人可修改名称、日期、交付要求或负责人，上级工作须进行中；后续改派人不因此获得永久管理权。接收人仅凭接收身份不能修改约定，可通过评论沟通。待接受且负责人不变时，确认仅保存修改，不代表接受；已拒绝时，确认保存并重新分配给所选负责人，允许仍选原负责人。交给他人需重新接受；有权操作者主动改为本人负责时直接进行中。提示随负责人选择说明结果，不增加二次确认。Case接受前不编辑或新增下属工作；Task重新分配后恢复有效任务计数和完成前检查，历次拒绝与责任变更记录保留。已完成或已终止工作只读。</p>
     <p>进行中的Case、subCase和Task由有权限的人员修改负责人，确认后立即生效，保持进行中，不重新接受，不增加待交接状态。只切换当前对象的负责人及其职责权限，不自动修改上级、下级的负责人或状态，不暂停下级，不重置日期、实际开始时间、进度、材料及历史。原负责人仅因原责任身份获得的权限随之取消，其独立拥有的其他职责不受影响。流转记录保留变更前后负责人、操作人、时间和说明；进行中负责人变更不产生系统内交接通知，后续通过飞书卡片通知，通知不作为生效前置条件，本原型未接入飞书。</p>
     <p>“【编辑示例】”包含我负责／我分配两个方向的待接受、已拒绝Case、subCase和Task，可在Case中心搜索“编辑示例”，或在我的工作中按分类和状态筛选体验。示例只补充一次，编辑、接受或拒绝后的结果会正常保存，刷新不重置，也不修改原有工作。</p>
-    <p>“我负责”与“我分配”的Case页签均提供全部状态、待接受、进行中、已完成、已拒绝、已终止，与Task筛选一致。Case中心主指标依次为进行中、已完成、已终止、超期、有阻塞，通过状态下拉框筛选包含待接受和已拒绝的全部真实状态，列表、树结构、甘特图及详情共用同一状态。Case模板中的Task可随创建保存，但Case接受前不能执行；接受后，本人安排且无需接受的Task自动开始，其余Task仍由各自负责人接受。</p>
+    <p>“我负责”与“我分配”的Case页签均提供全部状态、待接受、进行中、已完成、已拒绝、已终止，与Task筛选一致。Case中心指标依次为进行中、已拒绝、已完成、已终止、超期、有阻塞，不提供待接受统计卡，但清单、树结构、甘特图及详情仍展示真实待接受状态。Case模板中的Task可随创建保存，但Case接受前不能执行；接受后，本人安排且无需接受的Task自动开始，其余Task仍由各自负责人接受。</p>
     <p>Case模版库复用工作结构与交付要求，支持subCase与Task混合、多层subCase及只有直属Task的旧模版，列表统计全部层级。列表单选整个模版，点击名称只查看，不改变选择；右上角“使用所选模版”带入当前内容，详情的“使用此模版”直接打开创建配置，不先返回模版库，也不立即创建正式Case。“＋新建模版”维护公共定义。返回保留搜索及选择，搜索隐藏所选模版时清空选择。本期不提供版本选择、版本记录、历史切换或发布功能，新建用“保存模版”，编辑用“保存修改”，并保留内部修订号防止并发覆盖；保存只更新当前内容，不新增历史条目，既有旧记录不清除。模版详情的工作结构模块统一称为“内容清单”。根Case以展开的“新建Case”模块呈现，名称、背景、交付目标和完成标准在保存前必须填齐，编辑中可以留空；旧数据不自动补写，编辑保存时补齐。</p>
     <p>模版新建与编辑的内容清单沿用详情新增窗口的树形清单、蓝色名称、层级辅助线、展开收起、要求预览及卡片内新增下级形式；只有名称区缩进，其余列跨层对齐。保留类型和名称编辑、直属下级数量、要求、附件、新增下级及“×”移除，不展示实际负责人、日期、执行状态或完成进度；下级内容统计subCase和Task数量。顶部新增和卡片内新增均默认subCase，可切换Task；Task不能添加下级，有下级的subCase不能改为Task。查看要求在当前行下展开，编辑要求使用原有浮层，确认只更新草稿，最终随模版保存生效。移除分支需确认并可撤销，错误展开对应分支并定位字段，附件读取中不能新增、移除、切换类型、保存或离开。每项工作保存时须有名称、目标和标准，至少保留一项工作。</p>
     <p>模版只读详情以当前定义的根Case为树根，完整展示相同父子关系及排列顺序，默认展开，允许展开收起和只读查看要求及参考附件，不提供输入框、新增、移除或编辑；Task为叶子节点。类型使用无底色、无边框的Case／subCase／Task纯文字，编辑时仍为下拉框。清单720px紧凑靠左，名称与下级内容、要求相邻，不随宽屏拉大列间距；“要求”与“查看要求”实际文字中心同轴，根行“上方查看”也居中，窄屏仅在清单内滚动。旧数据缺少根名称时显示“模版根Case”，不补写历史。模版不保存实际负责人、对接人、日期、Project、设备关联、执行状态、评论或完成材料，也不提供偏移、建议工期或日期推算。</p>
@@ -7629,8 +7646,8 @@ function showHelp(){
     <p>已有对接人及对接说明控件的Task新增、编辑、Case编辑的Task表和模版实例工作行统一紧凑同排：名称、负责人、对接人、对接说明、开始日期、完成日期，要求和移除操作保留在同行对应位置；新增行的类型选择保留，Case编辑行不重复显示类型胶囊。对接人统一使用人员下拉框，可保持未选择或清空；已有名单外的历史姓名保留，不因编辑或恢复草稿而丢失。对接人、对接说明标签不再显示“（可选）”，但仍为非必填。对接人与负责人等宽；名称和对接说明可压缩，超长单行省略，悬停显示当前完整内容并自动换行，不截断实际保存值。已有移除按钮改为常显图标，不依赖悬停，不添加删除悬浮提示；原有删除限制及确认规则不变。没有对接控件的subCase、公共模版定义及只读详情不因对接字段调整。</p>
     <p>我的工作中“我负责”和“我分配”的卡片统一将Case、subCase、Task及Project类型胶囊放在名称前，与名称同一行；胶囊不压缩，长名称单行省略并悬停查看全文，状态仍独立位于右上角。卡片不再常驻完整上级路径及独立所属Project行，也不展示直属subCase或Task数量；下级结构和数量在详情页的内容清单或树结构查看。subCase和Task仅在标题下一行显示直属上级，按实际类型标注“所属Case”或“所属subCase”，所属名称使用不可点击的灰色文字，仅说明归属；悬停或聚焦时仍通过完整归属提示查看Project及全部祖先路径。卡片沿用“查看详情”进入当前工作，上下级跳转保留在详情页的层级导航中。顶层Case不显示上级行，其标题前的类型标识保留完整归属提示；Project卡片不重复显示“Project整体工作”，无上级行时不留空白。卡片移除待填写结论、附件数量和等待原因等辅助信息，相关操作及内容保留在详情中。存在重要更新时仅显示暖橙色（#C45116）、500字重的“有重要更新”文字，无底色、图标、数量、链接跳转、悬停交互或未读红点；没有更新时不留空提示行。重要更新的选择、权限及详情中的来源定位保持不变。长上级名称单行省略，不在卡片之间增加树形缩进或连接线；手机端仍可通过详情查看完整关系。Project筛选、卡片排序分页、状态、超期与风险判断、权限及返回位置不变。</p>
     <p>所有Case统一，不需要选择类型。根Case和subCase均可先不拆解，也可同时包含subCase与Task。没有下属工作不代表完成；由当前工作负责人填写结果或结论，说明满足目标与完成标准后完成。有有效下属工作时，须先完成这些工作并解决阻塞。验证目标可用不可行结论结束；未达成交付目标而放弃应终止，不能用完成掩盖。</p>
-    <p>Case中心搜索命中Case／subCase时，列表与甘特图展示该节点及完整可见下级分支，各状态后代均随行；命中Task只展示该Task及必要来源上级，不带出兄弟。直接命中的名称柔和高亮，未命中的后代和来源上级不高亮。重叠分支去重。看板仅统计直接命中工作，不统计未命中随行后代或来源上级；点击看板筛选命中对象，其分支仍完整展示。列表说明搜索命中数、分支工作数和当前展开显示数，甘特坐标包含随行工作的全部周期与进展。未提交输入不改变结果，无搜索时沿用原筛选规则。</p>
-    <p>Case中心统一查看Case、subCase与Task，移除“类型”文字和Case／Task选择按钮，不再应用或恢复遗留类型筛选。删除筛选按钮、弹窗及其中的负责人选择、Case范围选择和阻塞勾选功能，不再应用遗留的负责人精确筛选。主搜索为一体式搜索框：左侧内嵌“名称／负责人”下拉，默认名称，不提供全部；以浅色竖线分隔输入区，右侧内嵌可点击的放大镜搜索图标，保留“搜索”悬停提示及无障碍名称，不再显示独立文字按钮。有输入内容时才显示内嵌清空“×”，与搜索图标留出间隔。名称仅匹配Case／subCase／Task名称，负责人仅匹配当前工作负责人，不匹配创建人、分配人、历史负责人、上级名称或上级负责人。沿用不区分大小写的包含匹配。输入及范围选择只更新待提交内容并同步占位文字，不检索或重新渲染列表；点击搜索图标或按Enter后去除首尾空白并应用，中文输入法选词的Enter不提交。提交前保留上一次结果及统计，切换状态或视图不会自动提交。清空“×”立即撤销已提交及待提交关键词，保留搜索范围、状态、风险、来源Case及Project等条件；重置全部恢复空搜索与默认名称范围。列表与甘特图共享已提交搜索和待提交内容，详情返回保留二者，普通导航或新的来源范围入口不携带旧搜索草稿。指标依次为进行中、已完成、已终止、超期、有阻塞，五张卡片统一单选，点击另一张替换当前状态或风险条件，再次点击已选卡片取消，最多一张高亮；最后一张仅显示文字和项数，不显示阻塞图标，其他位置的阻塞图标保留。有阻塞按实际存在未解决阻塞的工作去重，不把无自身阻塞的上级重复计入。单选不改变统计口径，同一工作可分别计入超期与有阻塞，数量不相加作为风险总数。卡片数量按当前可见来源范围及已提交搜索统计，不因选中卡片而缩小其他卡片数量。旧叠加状态恢复时仅保留一项，优先保留有阻塞、其次超期、最后首个业务状态；待接受、已拒绝等真实状态和操作不变。列表与甘特图共用单选条件及来源范围；来源Project／Case说明与清除入口保留，Project风险明细可继续限定工作树，不提供新的手动Case范围选择。清除全部条件会清除状态、两项风险及来源Case，保留搜索和Project来源范围，Project来源可单独清除。上级来源节点不计入命中数量，展开收起不影响数量；树结构不使用这些条件，当前Case选择器保留，切回后搜索草稿和单选条件仍保留。查看详情返回保留各视图状态，不单独显示Task分配统计区。</p>
+    <p>Case中心暂不拆分独立看板，以当前结果范围的统计与筛选为定位。搜索直接命中Case／subCase后，将该节点及全部可见后代并集作为结果范围；Task命中仅包含自身，重叠分支去重。指标统计整个范围，而非仅直接命中项；每张卡拆分Case、subCase和Task数量，不代表工作量或整体完成率。当前符合筛选且直接命中的名称柔和高亮，未命中下级及灰化来源上级不高亮。点击指标后仅展示范围内自身符合条件的节点，不带回不符合条件的下级；必要来源祖先不计数、不绘制甘特周期。取消指标恢复完整分支，列表与甘特图保持同一范围和筛选结果。范围说明区分直接命中数、范围总数及类型构成，当前查看说明给出符合条件数，列表另显示已展开工作数。输入草稿不改变已提交结果。</p>
+    <p>Case中心统一查看Case、subCase与Task，不恢复旧类型筛选、通用筛选弹窗或负责人精确筛选。主搜索保留名称／负责人下拉、输入框、清空及搜索图标，直接匹配仅作用于工作自身名称或当前负责人；忽略大小写，点击搜索或非输入法确认Enter才提交。输入、分类切换不重绘结果，清空撤销已提交和待提交关键词但保留状态、风险、Project及Case来源条件；重置全部恢复默认。统计卡依次为进行中、已拒绝、已完成、已终止、超期、有阻塞，六卡等宽等高同排，窄屏仅在卡片区横向滚动；共同单选，再次点击取消，各卡数量不因当前筛选收缩。移除待接受统计卡但保留真实状态、范围计数及接受流程；四种可见业务状态加待接受等于范围总数，风险可重叠且不能与状态数量相加。有阻塞按工作自身存在未解决阻塞去重，不将下级问题复制成上级阻塞；风险卡不加阻塞图标，其他位置图标保留。旧叠加条件按有阻塞、超期、首个状态的优先级归一。来源范围及清除入口保留，不新增独立状态下拉或重复Task分配统计；树结构保持独立选择、展开和画布状态。详情返回保留各视图、搜索草稿、单选条件和展开状态。独立看板仅为后续设计讨论，本次不新增页面或复制现有Project总览、工作列表、甘特图及详情操作。</p>
     <p>创建入口按页面职责收敛：Case中心仅保留“＋新建Case”，点击直接创建顶层Case，不再显示新建类型菜单；已有Case的subCase与Task统一通过“详情 → 编辑 → 新增下级”进入新增窗口，详情内容清单不再提供新增按钮，编辑清单保留当前Case及各可操作分支的新增入口。模板创建从“Case模版库”选择模板进入。进入新增前沿用未保存编辑确认，取消继续编辑，确认放弃后才打开新增，不静默丢失修改。新增窗口不展示顶部标题，保留右上角关闭按钮及无障碍名称，默认一条subCase，顶部“＋新增”添加当前Case的直接下级，已有subCase卡片内的“新增下级”添加对应分支的直接下级，每条可切换Task或subCase。不展示所属Case背景或完整路径，新增位置由当前Case名称和分支卡片明确区分。Task行的类型、名称、负责人、对接人、对接说明、开始日期、完成日期及常显移除图标紧凑同排；subCase没有对接字段，保持原排布，窄屏仅在基本信息行内横向滚动。目标与要求默认收起，保留红色必填标识，漏填时自动展开；添加条目或上传附件不会重置当前可见条目的展开状态。新增点击创建或创建N项工作后直接校验并整批保存；保存时禁用提交并防止重复创建，失败不留下部分记录，保留填写和附件以便修正或重试。日期、权限、附件校验、未保存提醒和分配给他人后的接受流程不变。Task详情不提供创建入口，Project保留仅新建本Project顶层Case的快捷入口。普通新建Case不提供模板选择；原有带Task的草稿恢复到模板／批量配置流程，保留草稿、配置和派发前确认。</p>
     <p>普通新建Case在基本信息和目标要求下方提供可选内容清单，复用详情新增的同行字段、类型切换、“×”移除、要求和附件功能。初始清单为空，顶部新增默认添加当前Case的直属subCase，可切换Task；每张subCase卡片在完成日期后同一行提供“＋新增下级”，名称输入区适当缩短，默认subCase并可继续递归添加，Task不显示新增入口且保留原字段布局。有下级才显示展开箭头，名称区域通过缩进和轻量辅助线表达层级，其余字段不逐层缩窄；不展示已有工作分支。已有下级的subCase不能切换Task，移除分支前确认其全部下级范围。新增按钮右侧实时显示“直接新增到当前Case：当前Case名称”，名称未填写时不显示空冒号。每项工作日期独立填写并校验自己的直属上级范围，修改上级日期后同步更新限制但不自动修改下级日期。当前Case、全部层级及附件可一起暂存和恢复，旧平级草稿仍兼容；取消时统一保护，折叠本身不算修改，错误展开对应祖先并定位字段。附件读取期间不能增删分支、切换类型、创建、暂存或关闭。沿用创建前确认，修改字段、层级或附件后须重新确认；最终一次保存Case及全部下级，任一项失败不创建任何工作，也不移除已有草稿。父Case未接受时，下级不能提前开始；本人及他人的接受规则与模版结构创建共用，模版与历史批量流程不改变。</p>
     <p>编辑页进入的新增窗口默认subCase，仍可切换Task；当前Case直接新增在前，已有subCase在后，卡片内仍为已有下级在前、新增行在后。subCase与Task的草稿移除统一为同尺寸“×”图标，仅移除未创建条目。新增保留同行字段与全宽要求，类型、负责人、日期、按钮采用统一尺寸，名称和对接说明允许伸缩；窄屏只在行内横向滚动，不拆分成多组或添加空控件。已有subCase复用详情清单的可见工作树，默认展开其全部层级的subCase与Task，移除“多层结构”提示，使用名称列缩进及浅灰连接线直接表达归属；最后一个同级节点不拖尾，深层缩进仍有上限。仅有下级或新增行的subCase显示收起／展开标记，Task为叶子且无新增入口。用户手动收起后，填写、查看要求及上传附件不会重置其他分支状态。已有行展示蓝色名称、负责人、下级进展（Task为“—”）、开始日期、完成日期及超期提示、要求入口、状态和操作，沿用详情清单格式。查看要求在当前卡片内展开只读目标、完成标准及附件，Task另含对接信息与启用时的前置Task，不关闭新增窗口，不丢失填写，也不增加独立基本信息面板。只读分支可查看但不提供新增按钮，不可见分支及其后代不展示；每条新工作归属所在卡片的直接上级，不编辑原有工作信息。全局批量入口仍默认Task、选择一次直接上级并混合添加同级工作，不展示分支卡片或改变原布局。每行独立填写实际日期与目标标准，对接信息和附件可选；不新增subCase背景输入。创建N项只统计新工作，整批校验、一次保存，任一行有错误均不创建，保留填写和附件并展开新增位置；再次提交逐条校验分支权限和直接上级日期。展开或查看要求不算未保存修改；取消新增不会改变已有工作，附件随整批保存。</p>
